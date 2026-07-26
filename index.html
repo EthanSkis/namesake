@@ -12,7 +12,44 @@
 </head>
 <body>
 
-<div class="app">
+<!-- ══════════ AUTH SCREEN ══════════ -->
+<div class="auth-screen" id="authScreen">
+  <div class="auth-bg"></div>
+  <div class="auth-card">
+    <div class="auth-brand"><span class="logo-mark">◆</span> NAMESAKE</div>
+    <div class="auth-tag">Escrowed account marketplace · the handle is the product</div>
+
+    <div class="auth-tabs" id="authTabs">
+      <button class="auth-tab active" data-auth="signin" type="button">Sign in</button>
+      <button class="auth-tab" data-auth="signup" type="button">Create account</button>
+    </div>
+
+    <form class="auth-form" id="authForm" autocomplete="on">
+      <label class="auth-field auth-username hidden" id="authUsernameField">
+        <span>Username</span>
+        <input id="authUsername" type="text" autocomplete="username" spellcheck="false"
+               maxlength="24" placeholder="vaultworks">
+      </label>
+      <label class="auth-field">
+        <span>Email</span>
+        <input id="authEmail" type="email" autocomplete="email" spellcheck="false" placeholder="you@example.com" required>
+      </label>
+      <label class="auth-field">
+        <span>Password</span>
+        <input id="authPassword" type="password" autocomplete="current-password" minlength="6" placeholder="••••••••" required>
+      </label>
+      <div class="auth-error hidden" id="authError"></div>
+      <button class="btn btn-green btn-block" id="authSubmit" type="submit">Sign in</button>
+    </form>
+
+    <div class="auth-foot">
+      One account buys and sells. Login credentials are held server-side and
+      released only to a funded buyer through escrow.
+    </div>
+  </div>
+</div>
+
+<div class="app hidden" id="appRoot">
 
   <!-- ══════════ SIDEBAR ══════════ -->
   <aside class="sidebar" id="sidebar">
@@ -169,9 +206,11 @@
       <footer class="footer">
         <div class="footer-logo"><span class="logo-mark">◆</span> NAMESAKE</div>
         <p>What's for sale is an account; the handle is the product and the login is delivered through escrow.<br>
-        Demo build: credentials and escrow state live in your browser's localStorage, which is <b>not secure storage</b>.
-        A real deployment needs server-side encryption and an on-chain or custodial escrow agent. Trading platform
-        accounts may also violate that platform's terms of service.</p>
+        Users, listings and escrow state are stored server-side in Supabase with row-level security, so a seller's
+        sealed credentials are readable only by the buyer who funds escrow. On-chain payments are real transactions
+        signed in your wallet (Sepolia testnet by default). Funds paid into the escrow wallet are not released to
+        sellers automatically — a production deployment still needs an on-chain escrow contract or a custodial payout
+        agent. Trading platform accounts may also violate that platform's terms of service.</p>
         <p class="footer-fine">© 2026 Namesake · escrowed, not endorsed</p>
       </footer>
 
@@ -194,6 +233,8 @@
 
 <div class="toast-stack" id="toastStack"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.8/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
