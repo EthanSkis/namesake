@@ -1,34 +1,35 @@
 /* ═══════════════════════════════════════════════════
    NAMESAKE — escrowed name marketplace
-   No wallet, no balance: every purchase is paid individually
-   into escrow, which holds BOTH sides — the buyer's funds and
-   the seller's two secret fields — until delivery is confirmed.
+   Real users (Supabase Auth) and real data (Postgres + RLS).
+   One account both buys and sells; the buyer/seller switch is a
+   view. Every purchase is paid individually into escrow, which
+   holds BOTH sides — the buyer's funds and the seller's sealed
+   login credentials — until delivery is confirmed. Credentials
+   live server-side and are released only to the funded buyer.
+   On-chain payments are real transactions signed in the wallet.
    ═══════════════════════════════════════════════════ */
 
 'use strict';
 
-const STORAGE_KEY = 'namesake_state_v2';
+/* ── Deploy config ─────────────────────────────────── */
+const CFG = window.NAMESAKE_CONFIG || {};
 
-/* ── Config ────────────────────────────────────────
-   ESCROW_WALLET receives real on-chain payments from the buyer's
-   MetaMask. Set it to an address YOU control; while null, on-chain
-   payment is disabled and only the demo path works.
-
-   ALLOW_MAINNET stays false deliberately: this is a frontend-only
-   build with no arbiter and no automated payout, so a real escrow
-   release cannot happen. On Sepolia that's a harmless simulation;
-   on mainnet it would take real money it could never release. */
-const ESCROW_WALLET = null;
-const ALLOW_MAINNET = false;
-const SEPOLIA_ID = '0xaa36a7';
-const CHAIN_NAMES = {
-  '0x1': 'Ethereum Mainnet', '0xaa36a7': 'Sepolia Testnet', '0x89': 'Polygon',
-  '0xa4b1': 'Arbitrum One', '0x2105': 'Base', '0xa': 'OP Mainnet',
+/* ── Crypto / on-chain escrow config ───────────────── */
+const ESCROW_WALLET = (CFG.ESCROW_WALLET || '').trim();
+const ESCROW_CHAIN  = (CFG.ESCROW_CHAIN || 'sepolia').toLowerCase();
+const ALLOW_MAINNET = !!CFG.ALLOW_MAINNET;
+const REQUIRE_CONFIRMATION = CFG.REQUIRE_CONFIRMATION !== false;
+const CHAINS = {
+  sepolia: { id: '0xaa36a7', name: 'Sepolia Testnet', explorer: 'https://sepolia.etherscan.io/tx/' },
+  mainnet: { id: '0x1',      name: 'Ethereum Mainnet', explorer: 'https://etherscan.io/tx/' },
 };
+function targetChain() {
+  return (ESCROW_CHAIN === 'mainnet' && ALLOW_MAINNET) ? CHAINS.mainnet : CHAINS.sepolia;
+}
 
 const FEE_RATE = 0.025;              // marketplace fee, seller-side
-const INSPECTION_MS = 24 * 3600e3;   // buyer's window to confirm or dispute
 const MAX_SECRET = 400;
+const PREFS_KEY = 'namesake_prefs';
 
 const CUR = {
   usd:  { code: 'USD',  name: 'US Dollar', glyph: '$', color: '#2ecc71', dec: 2, cg: null },
@@ -51,11 +52,6 @@ const PLATFORMS = {
 const PLAT_COLORS = { ig: '#e1306c', x: '#4d9fff', tiktok: '#25f4ee', snap: '#f5d90a', discord: '#5865f2', gaming: '#00e701' };
 const CRED_LABELS = ['Login username or email', 'Password'];
 
-/* Escrow lifecycle:
-   awaiting_payment → held → (confirm) completed
-                           → (dispute) disputed → refunded | completed
-   Payment confirming flips awaiting_payment → held and unseals the
-   secrets to the buyer, starting the inspection window. */
 const STATUS_META = {
   awaiting_payment: { label: 'Awaiting payment', cls: 'pending' },
   held:             { label: 'In escrow',        cls: 'pending' },
@@ -65,71 +61,59 @@ const STATUS_META = {
   cancelled:        { label: 'Cancelled',        cls: 'failed' },
 };
 
-/* ── State ─────────────────────────────────────── */
+/* ── State ─────────────────────────────────────────── */
 
-let state = null;
+let sb = null;                 // supabase client
+let currentUser = null;        // { id, username, payoutAddr }
+let rtChannel = null;
+let refreshTimer = null, ratesTimer = null, tickTimer = null, refreshDebounce = null;
 
-function freshState() {
-  return {
-    role: 'buyer',
-    accounts: {
-      buyer:  { username: 'reduxx',    type: 'Buyer account',  joined: Date.now() },
-      seller: { username: 'vaultworks', type: 'Seller account', joined: Date.now(), payoutAddr: null },
-    },
-    listings: [],   // seller-supplied only — starts empty by design
-    escrows: [],
-    activity: [],
-    seq: 1,
-  };
+const state = {
+  role: 'buyer',               // view mode: 'buyer' | 'seller'
+  currency: 'usd',
+  listings: [],
+  escrows: [],
+  activity: [],
+  marketStats: { live: 0, in_escrow: 0, settled: 0, volume: 0 },
+};
+
+const view = { page: 'browse', cat: null, rarity: 'all', sort: 'new', search: '', feed: 'all' };
+
+/* ── Prefs (per-browser UI only) ───────────────────── */
+
+function savePrefs() {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ role: state.role, currency: state.currency })); }
+  catch (e) { /* private mode */ }
 }
-
-function save() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* private mode */ }
-}
-
-function load() {
+function loadPrefs() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) { state = JSON.parse(raw); normalize(); return; }
-  } catch (e) { /* fall through */ }
-  state = freshState();
-  try { localStorage.removeItem('namesake_state_v1'); } catch (e) { /* ignore */ }
-  save();
+    const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+    if (p.role === 'buyer' || p.role === 'seller') state.role = p.role;
+    if (p.currency && CUR[p.currency]) state.currency = p.currency;
+  } catch (e) { /* ignore */ }
 }
 
-function normalize() {
-  const f = freshState();
-  if (!state.role) state.role = 'buyer';
-  if (!state.accounts) state.accounts = f.accounts;
-  for (const k of ['listings', 'escrows', 'activity']) if (!Array.isArray(state[k])) state[k] = [];
-  if (typeof state.seq !== 'number') state.seq = 1;
-}
-
-const uid = (p) => p + (state.seq++).toString(36) + Date.now().toString(36).slice(-4);
-
-/* ── Helpers ───────────────────────────────────── */
+/* ── Helpers ───────────────────────────────────────── */
 
 const $ = (s) => document.querySelector(s);
-const me = () => state.accounts[state.role].username;
-const buyerName = () => state.accounts.buyer.username;
-const sellerName = () => state.accounts.seller.username;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const myName = () => (currentUser ? currentUser.username : '');
+const myId   = () => (currentUser ? currentUser.id : null);
 
-// A listing is "yours" only while you're acting as the seller account.
-// Acting as the buyer account, the seller account is a separate party —
-// which is what makes both sides of an escrow testable from one browser.
-const ownsListing = (l) => state.role === 'seller' && l.seller === sellerName();
+// A listing is "yours" if you're the seller — independent of the view.
+const ownsListing = (l) => !!currentUser && l.seller_id === currentUser.id;
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function fmt(usd) {
-  const c = state ? state.currency || 'usd' : 'usd';
+  const c = state.currency || 'usd';
   if (c === 'usd') return '$' + usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return (usd / rates[c]).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: CUR[c].dec }) + ' ' + CUR[c].code;
 }
 function fmtInt(usd) {
-  const c = state ? state.currency || 'usd' : 'usd';
+  const c = state.currency || 'usd';
   if (c === 'usd') return '$' + Math.round(usd).toLocaleString('en-US');
   return fmt(usd);
 }
@@ -168,16 +152,67 @@ function nameFontSize(name) {
   return l <= 2 ? 40 : l <= 4 ? 32 : l <= 6 ? 26 : l <= 8 ? 21 : 17;
 }
 
-function logEvent(kind, text, name, amount, actor) {
-  state.activity.unshift({ kind, text, name, amount, actor: actor || me(), at: Date.now() });
-  state.activity = state.activity.slice(0, 60);
+/* ── Row mappers (snake_case DB → camelCase UI) ─────── */
+
+function mapListing(r) {
+  return {
+    id: r.id, seller_id: r.seller_id, seller: r.seller_name,
+    name: r.name, platform: r.platform, priceUsd: Number(r.price_usd),
+    status: r.status, escrowId: r.escrow_id, listedAt: Date.parse(r.created_at),
+  };
+}
+function mapEscrow(r) {
+  return {
+    id: r.id, listingId: r.listing_id, name: r.name, platform: r.platform,
+    priceUsd: Number(r.price_usd), feeUsd: Number(r.fee_usd),
+    buyer_id: r.buyer_id, seller_id: r.seller_id, buyer: r.buyer_name, seller: r.seller_name,
+    status: r.status, payment: r.payment || {}, dispute: r.dispute || null,
+    timeline: (r.timeline || []).map(t => ({ at: Number(t.at), text: t.text })),
+    createdAt: Date.parse(r.created_at),
+    paidAt: r.paid_at ? Date.parse(r.paid_at) : null,
+    inspectionEndsAt: r.inspection_ends_at ? Date.parse(r.inspection_ends_at) : null,
+    completedAt: r.completed_at ? Date.parse(r.completed_at) : null,
+    resolvedAt: r.resolved_at ? Date.parse(r.resolved_at) : null,
+  };
+}
+function mapActivity(r) {
+  return { kind: r.kind, text: r.text, name: r.name, amount: r.amount != null ? Number(r.amount) : null, actor: r.actor, at: Date.parse(r.at) };
 }
 
-/* ── View state ────────────────────────────────── */
+/* ── Data layer ────────────────────────────────────── */
 
-const view = { page: 'browse', cat: null, rarity: 'all', sort: 'new', search: '', feed: 'all' };
+async function refreshData() {
+  if (!sb || !currentUser) return;
+  const [lRes, eRes, aRes, sRes] = await Promise.all([
+    sb.from('listings').select('*'),
+    sb.from('escrows').select('*').order('created_at', { ascending: false }),
+    sb.from('activity').select('*').order('at', { ascending: false }).limit(60),
+    sb.rpc('market_stats'),
+  ]);
+  if (!lRes.error) state.listings = (lRes.data || []).map(mapListing);
+  if (!eRes.error) state.escrows = (eRes.data || []).map(mapEscrow);
+  if (!aRes.error) state.activity = (aRes.data || []).map(mapActivity);
+  if (!sRes.error && sRes.data) state.marketStats = {
+    live: Number(sRes.data.live) || 0,
+    in_escrow: Number(sRes.data.in_escrow) || 0,
+    settled: Number(sRes.data.settled) || 0,
+    volume: Number(sRes.data.volume) || 0,
+  };
+}
 
-/* ── Navigation ────────────────────────────────── */
+function scheduleRefresh() {
+  clearTimeout(refreshDebounce);
+  refreshDebounce = setTimeout(async () => { await refreshData(); renderAll(); }, 350);
+}
+
+// Turn a Supabase/Postgres error into a readable message.
+function rpcMsg(error, fallback) {
+  if (!error) return fallback || 'Something went wrong.';
+  const m = (error.message || '').replace(/^.*?:\s*/, '');
+  return m || fallback || 'Something went wrong.';
+}
+
+/* ── Navigation ────────────────────────────────────── */
 
 const NAV = {
   buyer: [
@@ -187,6 +222,9 @@ const NAV = {
     { group: 'Platforms', items: Object.entries(PLATFORMS).map(([k, v]) => ({ cat: k, label: v })) },
     { group: 'Buyer', items: [
       { page: 'purchases', label: 'My Purchases', icon: 'cart', badge: 'purchases' },
+    ]},
+    { group: 'Account', items: [
+      { action: 'signout', label: 'Sign out', icon: 'out' },
     ]},
   ],
   seller: [
@@ -200,6 +238,9 @@ const NAV = {
       { action: 'sell', label: 'List an Account', icon: 'plus' },
       { action: 'payout', label: 'Payout Address', icon: 'gear' },
     ]},
+    { group: 'Account', items: [
+      { action: 'signout', label: 'Sign out', icon: 'out' },
+    ]},
   ],
 };
 
@@ -209,12 +250,14 @@ const ICO = {
   tag: '<path d="M21.4 11.6l-9-9C12 2.2 11.5 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .5.2 1 .6 1.4l9 9c.8.8 2 .8 2.8 0l7-7c.8-.8.8-2 0-2.8zM6.5 8C5.7 8 5 7.3 5 6.5S5.7 5 6.5 5 8 5.7 8 6.5 7.3 8 6.5 8z"/>',
   plus: '<path d="M12 4a1.2 1.2 0 011.2 1.2v5.6h5.6a1.2 1.2 0 010 2.4h-5.6v5.6a1.2 1.2 0 01-2.4 0v-5.6H5.2a1.2 1.2 0 010-2.4h5.6V5.2A1.2 1.2 0 0112 4z"/>',
   gear: '<path d="M12 8a4 4 0 100 8 4 4 0 000-8zm9.4 4a7.5 7.5 0 00-.1-1.2l2-1.6-2-3.4-2.4 1a7.5 7.5 0 00-2-1.2L16.5 3h-4l-.4 2.6c-.7.3-1.4.7-2 1.2l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 000 2.4l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2l.4 2.6h4l.4-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/>',
+  out: '<path d="M14 3a1 1 0 010 2H6a1 1 0 00-1 1v12a1 1 0 001 1h8a1 1 0 010 2H6a3 3 0 01-3-3V6a3 3 0 013-3h8zm4.3 5.3l3.4 3.4a1 1 0 010 1.4l-3.4 3.4a1 1 0 01-1.4-1.4l1.7-1.7H10a1 1 0 010-2h8.6l-1.7-1.7a1 1 0 011.4-1.4z"/>',
 };
 
 function badgeCount(kind) {
-  if (kind === 'purchases') return state.escrows.filter(e => e.buyer === buyerName() && ['awaiting_payment', 'held', 'disputed'].includes(e.status)).length;
-  if (kind === 'listings') return state.listings.filter(l => l.seller === sellerName() && l.status === 'active').length;
-  if (kind === 'sales') return state.escrows.filter(e => e.seller === sellerName() && ['held', 'disputed'].includes(e.status)).length;
+  const uid = myId();
+  if (kind === 'purchases') return state.escrows.filter(e => e.buyer_id === uid && ['awaiting_payment', 'held', 'disputed'].includes(e.status)).length;
+  if (kind === 'listings') return state.listings.filter(l => l.seller_id === uid && l.status === 'active').length;
+  if (kind === 'sales') return state.escrows.filter(e => e.seller_id === uid && ['held', 'disputed'].includes(e.status)).length;
   return 0;
 }
 
@@ -240,7 +283,8 @@ function renderNav() {
   nav.querySelectorAll('[data-page]').forEach(b => b.addEventListener('click', () => go(b.dataset.page)));
   nav.querySelectorAll('[data-cat]').forEach(b => b.addEventListener('click', () => { view.cat = b.dataset.cat; go('browse', true); }));
   nav.querySelectorAll('[data-action="sell"]').forEach(b => b.addEventListener('click', openSellModal));
-  nav.querySelectorAll('[data-action="payout"]').forEach(b => b.addEventListener('click', openPayoutModal));
+  nav.querySelectorAll('[data-action="payout"]').forEach(b => b.addEventListener('click', () => openPayoutModal(false)));
+  nav.querySelectorAll('[data-action="signout"]').forEach(b => b.addEventListener('click', signOut));
 }
 
 function go(page, keepCat) {
@@ -251,32 +295,30 @@ function go(page, keepCat) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-/* ── Header / stats ────────────────────────────── */
+/* ── Header / stats ────────────────────────────────── */
 
 function renderHeader() {
-  const acct = state.accounts[state.role];
-  $('#userName').textContent = acct.username;
-  $('#userRole').textContent = acct.type;
-  $('#userAvatar').textContent = acct.username[0].toUpperCase();
+  if (!currentUser) return;
+  $('#userName').textContent = currentUser.username;
+  $('#userRole').textContent = state.role === 'buyer' ? 'Buyer view' : 'Seller view';
+  $('#userAvatar').textContent = currentUser.username[0].toUpperCase();
   $('#userAvatar').className = 'avatar ' + state.role;
   document.querySelectorAll('#roleSwitch .role-btn').forEach(b =>
     b.classList.toggle('active', b.dataset.role === state.role));
   $('#curCode').textContent = CUR[state.currency || 'usd'].code;
   $('#curCoinIcon').innerHTML = coinIcon(state.currency || 'usd');
-  $('#promoEscrowCount').textContent = state.escrows.filter(e => ['awaiting_payment', 'held', 'disputed'].includes(e.status)).length;
+  $('#promoEscrowCount').textContent = state.marketStats.in_escrow;
 }
 
 function renderStats() {
-  const live = state.listings.filter(l => l.status === 'active').length;
-  const inEsc = state.escrows.filter(e => ['awaiting_payment', 'held', 'disputed'].includes(e.status)).length;
-  const done = state.escrows.filter(e => e.status === 'completed');
-  $('#statListings').textContent = live;
-  $('#statEscrows').textContent = inEsc;
-  $('#statSettled').textContent = done.length;
-  $('#statVolume').textContent = done.length ? fmtInt(done.reduce((s, e) => s + e.priceUsd, 0)) : '—';
+  const s = state.marketStats;
+  $('#statListings').textContent = s.live;
+  $('#statEscrows').textContent = s.in_escrow;
+  $('#statSettled').textContent = s.settled;
+  $('#statVolume').textContent = s.settled ? fmtInt(s.volume) : '—';
 }
 
-/* ── Browse grid ───────────────────────────────── */
+/* ── Browse grid ───────────────────────────────────── */
 
 function visibleListings() {
   let list = state.listings.filter(l => l.status === 'active');
@@ -327,33 +369,35 @@ function renderGrid() {
   $('#heroSection').classList.toggle('hidden', !showMarketChrome);
 
   let html = '', count = 0, title = '', emptyTitle = '', emptySub = '', showCta = false;
+  const uid = myId();
 
   if (view.page === 'browse') {
     const list = visibleListings();
     count = list.length;
     title = view.search ? `Results for “${esc(view.search)}”` : view.cat ? PLATFORMS[view.cat] : 'Marketplace';
     html = list.map(listingCard).join('');
-    emptyTitle = state.listings.length ? 'No matches' : 'The marketplace is empty';
-    emptySub = state.listings.length
+    const anyActive = state.listings.some(l => l.status === 'active');
+    emptyTitle = anyActive ? 'No matches' : 'The marketplace is empty';
+    emptySub = anyActive
       ? 'No accounts match your filters.'
-      : 'Every account here is seller-supplied. Nothing has been listed yet — switch to your seller account and list the first one.';
-    showCta = !state.listings.length;
+      : 'Every account here is seller-supplied. Nothing has been listed yet — switch to your seller view and list the first one.';
+    showCta = !anyActive;
   } else if (view.page === 'purchases') {
-    const rows = state.escrows.filter(e => e.buyer === buyerName()).sort((a, b) => b.createdAt - a.createdAt);
+    const rows = state.escrows.filter(e => e.buyer_id === uid).sort((a, b) => b.createdAt - a.createdAt);
     count = rows.length;
     title = 'My Purchases';
     html = rows.map(orderCard).join('');
     emptyTitle = 'No purchases yet';
     emptySub = 'Buy an account and its escrow will appear here.';
   } else if (view.page === 'sales') {
-    const rows = state.escrows.filter(e => e.seller === sellerName()).sort((a, b) => b.createdAt - a.createdAt);
+    const rows = state.escrows.filter(e => e.seller_id === uid).sort((a, b) => b.createdAt - a.createdAt);
     count = rows.length;
     title = 'My Sales';
     html = rows.map(orderCard).join('');
     emptyTitle = 'No sales yet';
     emptySub = 'When a buyer funds escrow on one of your listings, it shows up here.';
   } else if (view.page === 'listings') {
-    const rows = state.listings.filter(l => l.seller === sellerName()).sort((a, b) => b.listedAt - a.listedAt);
+    const rows = state.listings.filter(l => l.seller_id === uid).sort((a, b) => b.listedAt - a.listedAt);
     count = rows.length;
     title = 'My Listings';
     html = rows.map(sellerListingRow).join('');
@@ -383,12 +427,13 @@ function renderGrid() {
 
 function orderCard(e) {
   const m = STATUS_META[e.status];
-  const counterparty = state.role === 'buyer' ? e.seller : e.buyer;
+  const iAmBuyer = e.buyer_id === myId();
+  const counterparty = iAmBuyer ? e.seller : e.buyer;
   let sub = '';
   if (e.status === 'awaiting_payment') sub = 'Payment not completed';
   else if (e.status === 'held') {
     const left = e.inspectionEndsAt - Date.now();
-    sub = state.role === 'buyer'
+    sub = iAmBuyer
       ? `Secrets unsealed · auto-releases in ${countdown(left)}`
       : `Buyer inspecting · auto-releases in ${countdown(left)}`;
   } else if (e.status === 'completed') sub = 'Funds released to seller';
@@ -399,7 +444,7 @@ function orderCard(e) {
     <div class="order-card ${e.status}" role="button" tabindex="0" data-escrow="${e.id}">
       <div class="order-main">
         <div class="order-name">${esc(e.name)}</div>
-        <div class="order-sub">${state.role === 'buyer' ? 'from' : 'to'} ${esc(counterparty)} · ${timeAgo(e.createdAt)}</div>
+        <div class="order-sub">${iAmBuyer ? 'from' : 'to'} ${esc(counterparty)} · ${timeAgo(e.createdAt)}</div>
         <div class="order-sub2">${sub}</div>
       </div>
       <div class="order-right">
@@ -428,12 +473,12 @@ function sellerListingRow(l) {
     </div>`;
 }
 
-/* ── Activity feed ─────────────────────────────── */
+/* ── Activity feed ─────────────────────────────────── */
 
 function renderFeed() {
   const body = $('#feedBody');
   let rows = state.activity.slice(0, 40);
-  if (view.feed === 'mine') rows = rows.filter(a => a.actor === buyerName() || a.actor === sellerName());
+  if (view.feed === 'mine') rows = rows.filter(a => a.actor === myName());
   rows = rows.slice(0, 12);
   if (!rows.length) {
     body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted-2);padding:24px">No activity yet. It starts when the first account is listed.</td></tr>';
@@ -449,7 +494,7 @@ function renderFeed() {
     </tr>`).join('');
 }
 
-/* ── Toasts ────────────────────────────────────── */
+/* ── Toasts ────────────────────────────────────────── */
 
 const ICONS = {
   check: '<svg viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -466,7 +511,7 @@ function toast(title, sub, type = 'ok') {
   setTimeout(() => { el.classList.add('out'); el.addEventListener('animationend', () => el.remove(), { once: true }); }, 4400);
 }
 
-/* ── Modal plumbing ────────────────────────────── */
+/* ── Modal plumbing ────────────────────────────────── */
 
 function openModal(title, html, wide) {
   $('#modalTitle').innerHTML = title;
@@ -481,7 +526,7 @@ function closeModal() {
 }
 const mTitle = (ico, text) => `<svg viewBox="0 0 24 24" fill="currentColor">${ICO[ico]}</svg><span>${text}</span>`;
 
-/* ── Listing detail + checkout ─────────────────── */
+/* ── Listing detail + checkout ─────────────────────── */
 
 function openListingModal(id) {
   const l = state.listings.find(x => x.id === id);
@@ -509,8 +554,8 @@ function openListingModal(id) {
         <svg viewBox="0 0 24 24" fill="currentColor">${'<path d="M17 9V7A5 5 0 007 7v2H5v12h14V9h-2zM9 7a3 3 0 016 0v2H9V7z"/>'}</svg>
         Login credentials — delivered via escrow
       </div>
-      <div class="sealed-field"><span class="sf-label">${esc(l.secrets[0].label)}</span><span class="sf-mask">••••••••••••</span></div>
-      <div class="sealed-field"><span class="sf-label">${esc(l.secrets[1].label)}</span><span class="sf-mask">••••••••••••</span></div>
+      <div class="sealed-field"><span class="sf-label">${esc(CRED_LABELS[0])}</span><span class="sf-mask">••••••••••••</span></div>
+      <div class="sealed-field"><span class="sf-label">${esc(CRED_LABELS[1])}</span><span class="sf-mask">••••••••••••</span></div>
       <div class="sealed-note">The username and password unseal to the buyer the moment escrow is funded.</div>
     </div>
 
@@ -531,11 +576,8 @@ function openListingModal(id) {
 function openCheckout(listingId) {
   const l = state.listings.find(x => x.id === listingId);
   if (!l) return;
-  if (state.role !== 'buyer') {
-    toast('Switch to your buyer account', 'Purchases are made from a buyer account.', 'error');
-    return;
-  }
   const ethAmt = Math.max(0.000001, Math.round(l.priceUsd / rates.eth * 1e6) / 1e6);
+  const chain = targetChain();
   const chainReady = !!window.ethereum && !!ESCROW_WALLET;
 
   openModal(mTitle('cart', 'Pay into Escrow'), `
@@ -561,7 +603,7 @@ function openCheckout(listingId) {
       <button class="pay-method ${chainReady ? 'selected' : 'disabled'}" data-pay="chain" ${chainReady ? '' : 'disabled'}>
         <span class="pm-ico">🦊</span>
         <span class="pm-meta">
-          <span class="pm-t">MetaMask · Sepolia</span>
+          <span class="pm-t">MetaMask · ${chain.name}</span>
           <span class="pm-s">${!window.ethereum ? 'MetaMask not detected' : !ESCROW_WALLET ? 'Escrow address not configured' : 'Real on-chain payment to the escrow address'}</span>
         </span>
       </button>
@@ -593,155 +635,186 @@ function openCheckout(listingId) {
   };
 }
 
-/* ── Escrow actions ────────────────────────────── */
+/* ── Escrow actions (all server-side via RPC) ──────── */
 
-function fundEscrow(listingId, payment) {
-  const l = state.listings.find(x => x.id === listingId);
-  if (!l || l.status !== 'active') { toast('Listing unavailable', 'This account is no longer for sale.', 'error'); return; }
-
-  const now = Date.now();
-  const e = {
-    id: uid('E'),
-    listingId: l.id,
-    name: l.name,
-    priceUsd: l.priceUsd,
-    feeUsd: Math.round(l.priceUsd * FEE_RATE * 100) / 100,
-    seller: l.seller,
-    buyer: buyerName(),
-    status: 'held',
-    createdAt: now,
-    paidAt: now,
-    inspectionEndsAt: now + INSPECTION_MS,
-    payment,
-    // secrets move into the escrow record — the listing no longer carries them
-    secrets: l.secrets.map(s => ({ label: s.label, value: s.value })),
-    timeline: [
-      { at: now, text: 'Escrow opened by ' + buyerName() },
-      { at: now, text: payment.method === 'chain' ? `Payment sent on-chain (${payment.hash.slice(0, 10)}…)` : 'Payment simulated (demo)' },
-      { at: now, text: 'Funds held · login credentials unsealed to buyer' },
-    ],
-  };
-  state.escrows.unshift(e);
-  l.status = 'in_escrow';
-  l.escrowId = e.id;
-  delete l.secrets;
-  logEvent('escrow', 'Escrow funded', l.name, l.priceUsd, buyerName());
-  save();
+async function fundEscrow(listingId, payment) {
+  const btn = $('#payBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Funding escrow…'; }
+  const { data: eid, error } = await sb.rpc('fund_escrow', { p_listing_id: listingId, p_payment: payment });
+  if (error) {
+    toast('Could not fund escrow', rpcMsg(error, 'This account may no longer be available.'), 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Fund escrow'; }
+    return;
+  }
+  await refreshData();
   closeModal();
   renderAll();
+  const l = { name: state.escrows.find(e => e.id === eid)?.name || '' };
   toast('Escrow funded', `Login for @${l.name} unsealed. Secure the account, then confirm within 24h.`, 'gold');
-  setTimeout(() => openEscrowModal(e.id), 350);
+  setTimeout(() => openEscrowModal(eid), 350);
+}
+
+// Convert a decimal ETH amount to a wei BigInt without float error.
+function ethToWei(eth) {
+  const [i, f = ''] = String(eth).split('.');
+  const frac = (f + '0'.repeat(18)).slice(0, 18);
+  return BigInt(i || '0') * 10n ** 18n + BigInt(frac || '0');
+}
+
+async function ensureChain(chain) {
+  const current = await window.ethereum.request({ method: 'eth_chainId' });
+  if (current === chain.id) return true;
+  try {
+    await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] });
+    return true;
+  } catch (sw) {
+    // Sepolia may not be added to the wallet yet — offer to add it.
+    if (chain.id === CHAINS.sepolia.id && sw && sw.code === 4902) {
+      try {
+        await window.ethereum.request({
+          method: 'wallet_addEthereumChain',
+          params: [{
+            chainId: chain.id, chainName: 'Sepolia Testnet',
+            nativeCurrency: { name: 'Sepolia Ether', symbol: 'ETH', decimals: 18 },
+            rpcUrls: ['https://rpc.sepolia.org'],
+            blockExplorerUrls: ['https://sepolia.etherscan.io'],
+          }],
+        });
+        return true;
+      } catch (e2) { return false; }
+    }
+    return false;
+  }
+}
+
+async function waitForReceipt(hash, onTick) {
+  for (let i = 0; i < 150; i++) {          // ~6 min max at 2.5s intervals
+    const r = await window.ethereum.request({ method: 'eth_getTransactionReceipt', params: [hash] });
+    if (r) return r;
+    if (onTick) onTick(i);
+    await sleep(2500);
+  }
+  return null;
 }
 
 async function payOnChain(listingId, ethAmt) {
   if (!window.ethereum || !ESCROW_WALLET) return;
+  const chain = targetChain();
   const btn = $('#payBtn');
-  btn.disabled = true; btn.textContent = 'Confirm in MetaMask…';
+  const setBtn = (t, dis = true) => { if (btn) { btn.textContent = t; btn.disabled = dis; } };
+  setBtn('Connecting wallet…');
   try {
     const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
     const from = accounts[0];
-    const chainId = await window.ethereum.request({ method: 'eth_chainId' });
-    if (!ALLOW_MAINNET && chainId !== SEPOLIA_ID) {
-      try {
-        await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: SEPOLIA_ID }] });
-      } catch (sw) {
-        toast('Wrong network', 'Switch MetaMask to Sepolia Testnet to pay.', 'error');
-        btn.disabled = false; btn.textContent = 'Fund escrow';
-        return;
-      }
+
+    if (!(await ensureChain(chain))) {
+      toast('Wrong network', `Switch MetaMask to ${chain.name} to pay.`, 'error');
+      setBtn('Fund escrow', false);
+      return;
     }
-    const wei = BigInt(Math.round(ethAmt * 1e6)) * 10n ** 12n;
+
+    setBtn('Confirm in MetaMask…');
+    const value = '0x' + ethToWei(ethAmt).toString(16);
     const hash = await window.ethereum.request({
       method: 'eth_sendTransaction',
-      params: [{ from, to: ESCROW_WALLET, value: '0x' + wei.toString(16) }],
+      params: [{ from, to: ESCROW_WALLET, value }],
     });
-    fundEscrow(listingId, { method: 'chain', hash, from, chainId, eth: ethAmt });
+
+    let blockNumber = null;
+    if (REQUIRE_CONFIRMATION) {
+      setBtn('Waiting for confirmation…');
+      const receipt = await waitForReceipt(hash);
+      if (!receipt) {
+        toast('Still pending', 'Transaction broadcast but not yet confirmed. Check your wallet and try again shortly.', 'error');
+        setBtn('Fund escrow', false);
+        return;
+      }
+      if (receipt.status && receipt.status !== '0x1') {
+        toast('Transaction failed', 'The on-chain payment reverted. Nothing was placed into escrow.', 'error');
+        setBtn('Fund escrow', false);
+        return;
+      }
+      blockNumber = receipt.blockNumber || null;
+    }
+
+    await fundEscrow(listingId, {
+      method: 'chain', hash, from, chainId: chain.id, chainName: chain.name,
+      eth: ethAmt, blockNumber, explorer: chain.explorer,
+    });
   } catch (err) {
-    toast('Payment cancelled', 'The transaction was rejected in MetaMask.', 'error');
-    if (btn) { btn.disabled = false; btn.textContent = 'Fund escrow'; }
+    const rejected = err && (err.code === 4001 || /reject|denied/i.test(err.message || ''));
+    toast(rejected ? 'Payment cancelled' : 'Payment failed',
+      rejected ? 'The transaction was rejected in your wallet.' : (err && err.message) || 'Could not complete the on-chain payment.',
+      'error');
+    setBtn('Fund escrow', false);
   }
 }
 
-function releaseEscrow(id, auto) {
+async function releaseEscrow(id) {
+  const { error } = await sb.rpc('release_escrow', { p_escrow_id: id });
+  if (error) { toast('Could not release', rpcMsg(error), 'error'); return; }
   const e = state.escrows.find(x => x.id === id);
-  if (!e || e.status !== 'held') return;
-  e.status = 'completed';
-  e.completedAt = Date.now();
-  e.timeline.push({ at: Date.now(), text: auto ? 'Inspection window closed — auto-released to seller' : 'Buyer confirmed delivery — funds released to seller' });
-  const l = state.listings.find(x => x.id === e.listingId);
-  if (l) l.status = 'sold';
-  logEvent('release', auto ? 'Auto-released' : 'Delivery confirmed', e.name, e.priceUsd, e.buyer);
-  save();
+  await refreshData();
   renderAll();
-  if (!auto) { closeModal(); toast('Escrow released', `${esc(e.seller)} has been paid ${fmtInt(e.priceUsd - e.feeUsd)}.`); }
+  closeModal();
+  if (e) toast('Escrow released', `${esc(e.seller)} has been paid ${fmtInt(e.priceUsd - e.feeUsd)}.`);
 }
 
-function openDispute(id, reason) {
-  const e = state.escrows.find(x => x.id === id);
-  if (!e || e.status !== 'held') return;
-  e.status = 'disputed';
-  e.dispute = { reason, openedAt: Date.now() };
-  e.timeline.push({ at: Date.now(), text: 'Buyer opened a dispute: ' + reason });
-  logEvent('dispute', 'Dispute opened', e.name, e.priceUsd, e.buyer);
-  save();
+async function openDispute(id, reason) {
+  const { error } = await sb.rpc('open_dispute', { p_escrow_id: id, p_reason: reason });
+  if (error) { toast('Could not open dispute', rpcMsg(error), 'error'); return; }
+  await refreshData();
   renderAll();
   closeModal();
   toast('Dispute opened', 'Funds stay locked in escrow until it is resolved.', 'error');
 }
 
-function resolveDispute(id, outcome) {
+async function resolveDispute(id, outcome) {
   const e = state.escrows.find(x => x.id === id);
-  if (!e || e.status !== 'disputed') return;
-  const l = state.listings.find(x => x.id === e.listingId);
-  if (outcome === 'refund') {
-    e.status = 'refunded';
-    e.timeline.push({ at: Date.now(), text: 'Seller approved refund — funds returned to buyer' });
-    if (l) { l.status = 'active'; l.secrets = e.secrets.map(s => ({ ...s })); l.escrowId = null; }
-    logEvent('refund', 'Refunded', e.name, e.priceUsd, e.seller);
-    toast('Refund issued', `${fmtInt(e.priceUsd)} returned to ${e.buyer}.`);
-  } else {
-    e.timeline.push({ at: Date.now(), text: 'Seller contested the dispute — escalated to arbitration' });
-    e.dispute.contested = true;
-    logEvent('dispute', 'Dispute contested', e.name, e.priceUsd, e.seller);
-    toast('Dispute contested', 'Escalated — a real deployment routes this to an arbiter.', 'error');
-  }
-  e.resolvedAt = Date.now();
-  save();
+  const { error } = await sb.rpc('resolve_dispute', { p_escrow_id: id, p_outcome: outcome });
+  if (error) { toast('Could not resolve', rpcMsg(error), 'error'); return; }
+  await refreshData();
   renderAll();
   closeModal();
+  if (outcome === 'refund') toast('Refund issued', `${fmtInt(e ? e.priceUsd : 0)} returned to ${e ? e.buyer : 'the buyer'}.`);
+  else toast('Dispute contested', 'Escalated — a real deployment routes this to an arbiter.', 'error');
 }
 
-function checkAutoRelease() {
-  let changed = false;
-  state.escrows.forEach(e => {
-    if (e.status === 'held' && Date.now() >= e.inspectionEndsAt) { releaseEscrow(e.id, true); changed = true; }
-  });
-  if (changed) save();
-}
+/* ── Escrow detail modal ───────────────────────────── */
 
-/* ── Escrow detail modal ───────────────────────── */
-
-function openEscrowModal(id) {
+async function openEscrowModal(id) {
   const e = state.escrows.find(x => x.id === id);
   if (!e) return;
   const m = STATUS_META[e.status];
-  const isBuyer = state.role === 'buyer' && e.buyer === buyerName();
-  const isSeller = state.role === 'seller' && e.seller === sellerName();
+  const isBuyer = e.buyer_id === myId();
+  const isSeller = e.seller_id === myId();
   const revealed = e.status !== 'awaiting_payment';
+
+  // Fetch the delivered credentials — RLS only returns them to the buyer.
+  let secrets = null;
+  if (isBuyer && revealed) {
+    const { data } = await sb.from('escrow_secrets').select('secrets').eq('escrow_id', e.id).maybeSingle();
+    secrets = data && data.secrets ? data.secrets : null;
+  }
   const left = e.inspectionEndsAt - Date.now();
 
-  const secretsHtml = e.secrets.map((s, i) => `
+  const fields = (secrets && secrets.length) ? secrets : CRED_LABELS.map(label => ({ label, value: '' }));
+  const secretsHtml = fields.map((s, i) => `
     <div class="secret-field">
       <div class="sf-top">
         <span class="sf-label">${esc(s.label)}</span>
-        ${revealed && isBuyer ? `<button class="sf-copy" data-copy="${i}">Copy</button>` : ''}
+        ${revealed && isBuyer && s.value ? `<button class="sf-copy" data-copy="${i}">Copy</button>` : ''}
       </div>
-      <div class="sf-value ${revealed && isBuyer ? '' : 'masked'}" data-secret="${i}">${
-        revealed && isBuyer ? esc(s.value) : '•'.repeat(18)
+      <div class="sf-value ${revealed && isBuyer && s.value ? '' : 'masked'}" data-secret="${i}">${
+        revealed && isBuyer && s.value ? esc(s.value) : '•'.repeat(18)
       }</div>
     </div>`).join('');
 
-  openModal(mTitle('diamond', 'Escrow ' + e.id), `
+  const payLink = e.payment && e.payment.method === 'chain'
+    ? `<a class="tx-link" href="${(e.payment.explorer || CHAINS.sepolia.explorer) + e.payment.hash}" target="_blank" rel="noopener">${String(e.payment.hash).slice(0, 10)}…</a>`
+    : 'Simulated (demo)';
+
+  openModal(mTitle('diamond', 'Escrow ' + e.id.slice(0, 8)), `
     <div class="escrow-top">
       <div>
         <div class="co-name">@${esc(e.name)}</div>
@@ -754,10 +827,7 @@ function openEscrowModal(id) {
       <div class="detail-row"><span class="k">Amount held</span><span class="v">${fmt(e.priceUsd)}</span></div>
       <div class="detail-row"><span class="k">Marketplace fee (${(FEE_RATE * 100).toFixed(1)}%)</span><span class="v">${fmt(e.feeUsd)}</span></div>
       <div class="detail-row"><span class="k">Seller receives</span><span class="v green">${fmt(e.priceUsd - e.feeUsd)}</span></div>
-      <div class="detail-row"><span class="k">Payment</span><span class="v">${
-        e.payment.method === 'chain'
-          ? `<a class="tx-link" href="https://sepolia.etherscan.io/tx/${e.payment.hash}" target="_blank" rel="noopener">${e.payment.hash.slice(0, 10)}…</a>`
-          : 'Simulated (demo)'}</span></div>
+      <div class="detail-row"><span class="k">Payment</span><span class="v">${payLink}</span></div>
       ${e.status === 'held' ? `<div class="detail-row"><span class="k">Auto-release in</span><span class="v gold">${countdown(left)}</span></div>` : ''}
     </div>
 
@@ -783,9 +853,9 @@ function openEscrowModal(id) {
     ${isSeller && e.status === 'disputed' ? `
       <div class="dispute-box">
         <div class="db-head">Buyer's reason</div>
-        <div class="db-reason">${esc(e.dispute.reason)}</div>
+        <div class="db-reason">${esc(e.dispute ? e.dispute.reason : '')}</div>
       </div>
-      ${e.dispute.contested ? '' : `
+      ${e.dispute && e.dispute.contested ? '' : `
       <div class="action-row">
         <button class="btn btn-red" id="refundBtn">Refund buyer</button>
         <button class="btn btn-ghost" id="contestBtn">Contest</button>
@@ -794,8 +864,8 @@ function openEscrowModal(id) {
     ${isBuyer && e.status === 'disputed' ? `
       <div class="dispute-box">
         <div class="db-head">Your dispute</div>
-        <div class="db-reason">${esc(e.dispute.reason)}</div>
-        <div class="sealed-note">${e.dispute.contested
+        <div class="db-reason">${esc(e.dispute ? e.dispute.reason : '')}</div>
+        <div class="sealed-note">${e.dispute && e.dispute.contested
           ? 'The seller contested. A real deployment escalates this to an arbiter.'
           : 'Waiting on the seller to refund or contest.'}</div>
       </div>` : ''}
@@ -808,12 +878,12 @@ function openEscrowModal(id) {
 
   document.querySelectorAll('[data-copy]').forEach(b =>
     b.addEventListener('click', () => {
-      navigator.clipboard.writeText(e.secrets[+b.dataset.copy].value)
+      navigator.clipboard.writeText(fields[+b.dataset.copy].value)
         .then(() => { b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1400); })
         .catch(() => toast('Copy failed', 'Select the value and copy manually.', 'error'));
     }));
 
-  const cb = $('#confirmBtn'); if (cb) cb.onclick = () => releaseEscrow(e.id, false);
+  const cb = $('#confirmBtn'); if (cb) cb.onclick = () => releaseEscrow(e.id);
   const db = $('#disputeBtn'); if (db) db.onclick = () => openDisputeForm(e.id);
   const rb = $('#refundBtn'); if (rb) rb.onclick = () => resolveDispute(e.id, 'refund');
   const ctb = $('#contestBtn'); if (ctb) ctb.onclick = () => resolveDispute(e.id, 'contest');
@@ -850,16 +920,16 @@ function openDisputeForm(id) {
   };
 }
 
-/* ── Seller: list a name ───────────────────────── */
+/* ── Seller: list a name ───────────────────────────── */
 
 function openSellModal() {
   if (state.role !== 'seller') {
     state.role = 'seller';
-    save();
+    savePrefs();
     renderAll();
-    toast('Switched to seller account', 'Listing is done from your seller account.');
+    toast('Switched to seller view', 'Listing is done from your seller view.');
   }
-  if (!state.accounts.seller.payoutAddr) { openPayoutModal(true); return; }
+  if (!currentUser.payoutAddr) { openPayoutModal(true); return; }
 
   openModal(mTitle('plus', 'List an Account'), `
     <div class="sell-label">Platform</div>
@@ -897,9 +967,10 @@ function openSellModal() {
     <input class="ti mono" id="s2value" maxlength="${MAX_SECRET}" placeholder="the account password" autocomplete="off" spellcheck="false">
 
     <button class="btn btn-green btn-block sell-submit" id="listBtn">Seal &amp; list account</button>
-    <div class="dep-warn red"><b>Demo storage warning.</b> This username and password are saved in your browser's
-    localStorage in plain text. Fine for a local demo, unacceptable in production — a real build encrypts them
-    server-side and releases them only to the funded buyer. Don't paste a real password here.</div>`);
+    <div class="dep-warn"><b>How credentials are stored.</b> The username and password are held server-side in
+    Supabase under row-level security: sealed to everyone while the listing is live, then released only to the
+    buyer who funds escrow — never visible to other buyers, and hidden from you once sold. Only list accounts you
+    have the right to sell.</div>`);
 
   let cat = 'ig';
   document.querySelectorAll('#catOpts .cat-opt').forEach(b =>
@@ -928,27 +999,28 @@ function openSellModal() {
   updateNet();
   nameInput.focus();
 
-  $('#listBtn').onclick = () => {
+  $('#listBtn').onclick = async () => {
     const name = nameInput.value.trim().replace(/^@+/, '');
     const price = Math.floor(Number(priceInput.value));
     const s1v = $('#s1value').value.trim(), s2v = $('#s2value').value.trim();
 
     if (!name) { toast('Handle required', 'Enter the account handle you\'re selling.', 'error'); return; }
     if (!/^[\w.\-]{1,24}$/.test(name)) { toast('Invalid handle', 'Letters, numbers, dot, dash and underscore only.', 'error'); return; }
-    if (state.listings.some(l => l.name.toLowerCase() === name.toLowerCase() && l.platform === cat && l.status !== 'sold')) {
-      toast('Already listed', 'You already have a live listing for that handle on this platform.', 'error'); return;
-    }
     if (!(price >= 1 && price <= 1000000)) { toast('Invalid price', 'Pick a price between $1 and $1,000,000.', 'error'); return; }
     if (!s1v) { toast('Username required', 'Enter the login username or email for the account.', 'error'); return; }
     if (!s2v) { toast('Password required', 'Enter the account password the buyer will receive.', 'error'); return; }
 
-    state.listings.unshift({
-      id: uid('L'), name, priceUsd: price, platform: cat,
-      seller: sellerName(), listedAt: Date.now(), status: 'active', escrowId: null,
-      secrets: [{ label: CRED_LABELS[0], value: s1v }, { label: CRED_LABELS[1], value: s2v }],
+    const btn = $('#listBtn');
+    btn.disabled = true; btn.textContent = 'Sealing…';
+    const { error } = await sb.rpc('create_listing', {
+      p_name: name, p_platform: cat, p_price_usd: price, p_secret1: s1v, p_secret2: s2v,
     });
-    logEvent('list', 'Account listed', name, price, sellerName());
-    save();
+    if (error) {
+      toast('Could not list', rpcMsg(error, 'Check the handle and try again.'), 'error');
+      btn.disabled = false; btn.textContent = 'Seal & list account';
+      return;
+    }
+    await refreshData();
     closeModal();
     view.page = 'listings';
     renderAll();
@@ -956,18 +1028,17 @@ function openSellModal() {
   };
 }
 
-function delist(id) {
+async function delist(id) {
   const l = state.listings.find(x => x.id === id);
-  if (!l || l.status !== 'active') return;
-  state.listings = state.listings.filter(x => x.id !== id);
-  logEvent('delist', 'Listing removed', l.name, l.priceUsd, sellerName());
-  save();
+  const { error } = await sb.rpc('delist_listing', { p_listing_id: id });
+  if (error) { toast('Could not delist', rpcMsg(error), 'error'); return; }
+  await refreshData();
   renderAll();
-  toast(`@${l.name} delisted`, 'Account removed from the marketplace along with its sealed login.');
+  if (l) toast(`@${l.name} delisted`, 'Account removed from the marketplace along with its sealed login.');
 }
 
 function openPayoutModal(fromSell) {
-  const cur = state.accounts.seller.payoutAddr;
+  const cur = currentUser.payoutAddr;
   openModal(mTitle('gear', 'Seller Payout Address'), `
     <p class="sell-hint" style="margin-top:0">${fromSell
       ? 'Set a payout address before listing — released escrows pay out here.'
@@ -978,18 +1049,21 @@ function openPayoutModal(fromSell) {
     <div class="dep-warn"><b>Payouts are not automated in this build.</b> Releasing an escrow records the
     payout against this address; actually moving funds needs an escrow contract or a backend signer.</div>`);
 
-  $('#savePayout').onclick = () => {
+  $('#savePayout').onclick = async () => {
     const v = $('#payoutInput').value.trim();
     if (!/^0x[a-fA-F0-9]{40}$/.test(v)) { toast('Invalid address', 'Enter a 42-character 0x… ETH address.', 'error'); return; }
-    state.accounts.seller.payoutAddr = v;
-    save();
+    const btn = $('#savePayout');
+    btn.disabled = true; btn.textContent = 'Saving…';
+    const { error } = await sb.rpc('set_payout', { p_addr: v });
+    if (error) { toast('Could not save', rpcMsg(error), 'error'); btn.disabled = false; btn.textContent = 'Save address'; return; }
+    currentUser.payoutAddr = v;
     closeModal();
     toast('Payout address saved', v.slice(0, 6) + '…' + v.slice(-4));
     if (fromSell) setTimeout(openSellModal, 300);
   };
 }
 
-/* ── Live rates + currency menu ────────────────── */
+/* ── Live rates + currency menu ────────────────────── */
 
 async function fetchRates() {
   const ids = Object.values(CUR).map(c => c.cg).filter(Boolean).join(',');
@@ -1000,7 +1074,7 @@ async function fetchRates() {
     for (const [k, cfg] of Object.entries(CUR)) if (cfg.cg && j[cfg.cg]?.usd) rates[k] = j[cfg.cg].usd;
     ratesLive = true;
   } catch (e) { ratesLive = false; }
-  renderAll();
+  if (currentUser) renderAll();
   if (!$('#currencyMenu').classList.contains('hidden')) renderCurrencyMenu();
 }
 
@@ -1019,13 +1093,14 @@ function renderCurrencyMenu() {
   menu.querySelectorAll('.coin-row').forEach(b =>
     b.addEventListener('click', () => {
       state.currency = b.dataset.cur;
-      save(); menu.classList.add('hidden'); renderAll();
+      savePrefs(); menu.classList.add('hidden'); renderAll();
     }));
 }
 
-/* ── Render root ───────────────────────────────── */
+/* ── Render root ───────────────────────────────────── */
 
 function renderAll() {
+  if (!currentUser) return;
   renderHeader();
   renderNav();
   renderStats();
@@ -1033,20 +1108,141 @@ function renderAll() {
   renderFeed();
 }
 
-/* ── Init ──────────────────────────────────────── */
+/* ── Auth ──────────────────────────────────────────── */
 
-function init() {
-  load();
-  if (!state.currency) state.currency = 'usd';
+function showAuthError(msg) {
+  const el = $('#authError');
+  el.textContent = msg;
+  el.classList.toggle('hidden', !msg);
+}
 
+function setAuthMode(mode) {
+  const signup = mode === 'signup';
+  document.querySelectorAll('#authTabs .auth-tab').forEach(b => b.classList.toggle('active', b.dataset.auth === mode));
+  $('#authUsernameField').classList.toggle('hidden', !signup);
+  $('#authUsername').required = signup;
+  $('#authPassword').autocomplete = signup ? 'new-password' : 'current-password';
+  $('#authSubmit').textContent = signup ? 'Create account' : 'Sign in';
+  showAuthError('');
+}
+
+function wireAuthForm() {
+  document.querySelectorAll('#authTabs .auth-tab').forEach(b =>
+    b.addEventListener('click', () => setAuthMode(b.dataset.auth)));
+
+  $('#authForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const mode = document.querySelector('#authTabs .auth-tab.active').dataset.auth;
+    const email = $('#authEmail').value.trim();
+    const password = $('#authPassword').value;
+    const username = $('#authUsername').value.trim();
+    const btn = $('#authSubmit');
+    showAuthError('');
+
+    if (!email || !password) { showAuthError('Enter your email and password.'); return; }
+    if (mode === 'signup' && !/^[A-Za-z0-9_.-]{3,24}$/.test(username)) {
+      showAuthError('Username must be 3–24 characters: letters, numbers, dot, dash, underscore.'); return;
+    }
+
+    btn.disabled = true; btn.textContent = mode === 'signup' ? 'Creating…' : 'Signing in…';
+    try {
+      if (mode === 'signup') {
+        const { data: ok, error: chkErr } = await sb.rpc('username_available', { p_username: username });
+        if (chkErr) throw chkErr;
+        if (!ok) { showAuthError('That username is taken. Pick another.'); return; }
+        const { data, error } = await sb.auth.signUp({ email, password, options: { data: { username } } });
+        if (error) throw error;
+        if (!data.session) {
+          // Fallback if a session wasn't returned (e.g. confirmation enabled).
+          const { error: siErr } = await sb.auth.signInWithPassword({ email, password });
+          if (siErr) { showAuthError('Account created. Please sign in.'); setAuthMode('signin'); return; }
+        }
+      } else {
+        const { error } = await sb.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      }
+    } catch (err) {
+      showAuthError(rpcMsg(err, 'Authentication failed.'));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = document.querySelector('#authTabs .auth-tab.active').dataset.auth === 'signup' ? 'Create account' : 'Sign in';
+    }
+  });
+}
+
+async function loadProfile(user) {
+  const { data } = await sb.from('profiles').select('id, username, payout_addr').eq('id', user.id).maybeSingle();
+  if (data) return { id: data.id, username: data.username, payoutAddr: data.payout_addr };
+  const uname = (user.user_metadata && user.user_metadata.username) || ('user_' + user.id.slice(0, 8));
+  return { id: user.id, username: uname, payoutAddr: null };
+}
+
+function startTimers() {
+  stopTimers();
+  ratesTimer = setInterval(fetchRates, 60000);
+  refreshTimer = setInterval(async () => { await refreshData(); renderAll(); }, 30000);
+  tickTimer = setInterval(() => { if (currentUser && view.page !== 'browse') renderGrid(); }, 1000);
+}
+function stopTimers() {
+  [ratesTimer, refreshTimer, tickTimer].forEach(t => t && clearInterval(t));
+  ratesTimer = refreshTimer = tickTimer = null;
+}
+
+function subscribeRealtime() {
+  if (rtChannel) return;
+  rtChannel = sb.channel('namesake-changes')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'listings' }, scheduleRefresh)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'escrows' }, scheduleRefresh)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'activity' }, scheduleRefresh)
+    .subscribe();
+}
+function unsubscribeRealtime() {
+  if (rtChannel) { sb.removeChannel(rtChannel); rtChannel = null; }
+}
+
+let entering = false;
+async function enterApp(user) {
+  if (entering) return;
+  if (currentUser && currentUser.id === user.id) return;
+  entering = true;
+  try { currentUser = await loadProfile(user); }
+  finally { entering = false; }
+  $('#authScreen').classList.add('hidden');
+  $('#appRoot').classList.remove('hidden');
+  await refreshData();
+  renderAll();
+  subscribeRealtime();
+  startTimers();
+  fetchRates();
+}
+
+function exitApp() {
+  currentUser = null;
+  stopTimers();
+  unsubscribeRealtime();
+  closeModal();
+  state.listings = []; state.escrows = []; state.activity = [];
+  $('#appRoot').classList.add('hidden');
+  $('#authScreen').classList.remove('hidden');
+  setAuthMode('signin');
+}
+
+async function signOut() {
+  try { await sb.auth.signOut(); } catch (e) { /* ignore */ }
+  // onAuthStateChange handles the UI teardown.
+}
+
+/* ── Static UI wiring (independent of auth) ────────── */
+
+function wireStaticUI() {
   document.querySelectorAll('#roleSwitch .role-btn').forEach(b =>
     b.addEventListener('click', () => {
       state.role = b.dataset.role;
       view.page = 'browse';
       view.cat = null;
-      save();
+      savePrefs();
       renderAll();
-      toast('Account switched', `Now acting as ${state.accounts[state.role].username} (${state.accounts[state.role].type.toLowerCase()}).`);
+      toast('View switched', `Now in your ${state.role} view.`);
     }));
 
   $('#burgerBtn').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
@@ -1090,12 +1286,36 @@ function init() {
 
   $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
   $('#modal').querySelector('[data-close]').addEventListener('click', closeModal);
+}
 
-  checkAutoRelease();
-  renderAll();
-  fetchRates();
-  setInterval(fetchRates, 60000);
-  setInterval(() => { checkAutoRelease(); renderGrid(); }, 30000);
+/* ── Init ──────────────────────────────────────────── */
+
+async function init() {
+  loadPrefs();
+  wireStaticUI();
+
+  if (!window.supabase || !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY) {
+    showAuthError('Backend not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY in config.js.');
+    return;
+  }
+
+  sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+  });
+  wireAuthForm();
+  setAuthMode('signin');
+
+  // Single source of truth for auth state. INITIAL_SESSION fires once on
+  // setup (covering a persisted session), then SIGNED_IN / SIGNED_OUT.
+  // Defer the work off the callback so we never re-enter the auth lock.
+  sb.auth.onAuthStateChange((event, session) => {
+    const user = session && session.user;
+    if (user) {
+      if (!currentUser || currentUser.id !== user.id) setTimeout(() => enterApp(user), 0);
+    } else if (currentUser) {
+      exitApp();
+    }
+  });
 }
 
 init();
