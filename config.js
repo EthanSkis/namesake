@@ -14,33 +14,51 @@ window.NAMESAKE_CONFIG = {
   SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZhY2l4dHdod251ZnNjdWFiZHliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUwMTQ5NjIsImV4cCI6MjEwMDU5MDk2Mn0.zG6wqUsuB-AuUylSP68cnPSWpGxK_FjP6ZDhyoXIVLI',
 
   /* ── Crypto / on-chain escrow (Solana) ───────────
-     ESCROW_WALLET is the platform Solana address (base58) that
-     receives buyer payments. Operator-only — NOT editable from the
-     UI, so a user can never redirect escrow payments to themselves.
-     Leave it empty ('') to keep on-chain payment disabled (the
-     demo/simulated path still works). Set it to an address YOU
-     control to enable real SOL payments. */
+     IMPORTANT: the live escrow settings are stored SERVER-SIDE in the
+     `app_config` table (escrow_wallet, escrow_chain, solana_rpc,
+     demo_enabled) and are loaded from there at runtime. The values
+     below are only first-paint fall-backs used before the database is
+     reached; the database always wins. Change the real settings with:
+
+       update public.app_config
+         set escrow_wallet = '<YOUR_SOLANA_ADDRESS>',
+             escrow_chain  = 'devnet',      -- or 'mainnet'
+             demo_enabled  = false          -- turn off simulated pay
+         where id = 1;
+
+     A buyer's SOL is paid to escrow_wallet, then the `fund-escrow`
+     Edge Function re-verifies the transaction on-chain (recipient,
+     amount, confirmation, no replay) before any escrow is created —
+     the browser can never mark a payment as received on its own.
+
+     PAYOUTS ARE AUTOMATED: the `payout` Edge Function runs every
+     minute (pg_cron) and pays released escrows to sellers / refunds
+     to buyers, signing from the escrow wallet. It stays inert until
+     the operator sets the wallet's secret key:
+
+       supabase secrets set ESCROW_SECRET_KEY='[..64 bytes..]'   (or base58)
+
+     Keep that key on the server ONLY. It is never shipped to the browser. */
   ESCROW_WALLET: '',
 
-  /* Target Solana cluster:
+  /* First-paint fall-back cluster (app_config.escrow_chain overrides):
        'devnet'  — real on-chain SOL transfers with valueless devnet
                    SOL (recommended: real crypto rails, no money at risk).
        'mainnet' — real SOL. Only meaningful with ALLOW_MAINNET.       */
   ESCROW_CHAIN: 'devnet',
 
-  /* Optional RPC endpoint override. Empty ⇒ the public endpoint for
-     the selected cluster. Public endpoints are rate-limited; for real
-     traffic use your own (Helius, QuickNode, Triton, …). */
+  /* First-paint fall-back RPC (app_config.solana_rpc overrides). Empty
+     ⇒ the public endpoint for the selected cluster. Public endpoints
+     are rate-limited; for real traffic use your own (Helius,
+     QuickNode, Triton, …). */
   SOLANA_RPC: '',
 
-  /* Mainnet is gated off by default. This is a frontend-only build
-     with no automated payout: SOL paid into the escrow wallet cannot
-     be released to sellers programmatically. Only enable mainnet if
-     you operate a real arbiter / manual payout process. */
+  /* Mainnet is gated off in the client by default. Real SOL settles
+     for real; only enable mainnet once you have funded the escrow
+     wallet and set ESCROW_SECRET_KEY so automated payouts can run. */
   ALLOW_MAINNET: false,
 
   /* Require the buyer's SOL payment to be confirmed on-chain before
-     the escrow funds and credentials unseal. Keep true for real
-     settlement guarantees. */
+     handing the signature to the verifier. Keep true. */
   REQUIRE_CONFIRMATION: true,
 };

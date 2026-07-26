@@ -14,12 +14,34 @@
 /* ── Deploy config ─────────────────────────────────── */
 const CFG = window.NAMESAKE_CONFIG || {};
 
-/* ── Crypto / on-chain escrow config (Solana) ──────── */
-const ESCROW_WALLET = (CFG.ESCROW_WALLET || '').trim();
-const ESCROW_CHAIN  = (CFG.ESCROW_CHAIN || 'devnet').toLowerCase();
+/* ── Crypto / on-chain escrow config (Solana) ──────────
+   The escrow wallet, cluster and RPC live server-side in the
+   `app_config` table so the operator controls them centrally and no
+   user can redirect payments. config.js only supplies fall-back
+   defaults for the very first paint; loadRuntimeConfig() overwrites
+   these from the database once Supabase is reachable. */
+let ESCROW_WALLET = (CFG.ESCROW_WALLET || '').trim();
+let ESCROW_CHAIN  = (CFG.ESCROW_CHAIN || 'devnet').toLowerCase();
+let SOLANA_RPC    = (CFG.SOLANA_RPC || '').trim();
+let DEMO_ENABLED  = true;   // set from app_config.demo_enabled at boot
 const ALLOW_MAINNET = !!CFG.ALLOW_MAINNET;
-const SOLANA_RPC    = (CFG.SOLANA_RPC || '').trim();
 const REQUIRE_CONFIRMATION = CFG.REQUIRE_CONFIRMATION !== false;
+
+/* Pull operator-controlled settings from the database. Falls back to
+   the config.js defaults if the row can't be read. */
+async function loadRuntimeConfig() {
+  try {
+    const { data, error } = await sb
+      .from('app_config')
+      .select('escrow_wallet,escrow_chain,solana_rpc,demo_enabled')
+      .eq('id', 1).maybeSingle();
+    if (error || !data) return;
+    if (data.escrow_wallet != null) ESCROW_WALLET = String(data.escrow_wallet).trim();
+    if (data.escrow_chain)          ESCROW_CHAIN  = String(data.escrow_chain).toLowerCase();
+    if (data.solana_rpc != null)    SOLANA_RPC    = String(data.solana_rpc).trim();
+    DEMO_ENABLED = data.demo_enabled !== false;
+  } catch (_) { /* keep config.js defaults */ }
+}
 
 function solChain() {
   const mainnet = ESCROW_CHAIN === 'mainnet' && ALLOW_MAINNET;
@@ -632,13 +654,13 @@ function openCheckout(listingId) {
           <span class="pm-s">${!getPhantom() ? 'Phantom wallet not detected' : !ESCROW_WALLET ? 'Escrow address not configured' : 'Real on-chain SOL payment to the escrow address'}</span>
         </span>
       </button>
-      <button class="pay-method ${chainReady ? '' : 'selected'}" data-pay="demo">
+      ${DEMO_ENABLED ? `<button class="pay-method ${chainReady ? '' : 'selected'}" data-pay="demo">
         <span class="pm-ico">◆</span>
         <span class="pm-meta">
           <span class="pm-t">Simulated payment</span>
           <span class="pm-s">Marks escrow funded instantly — demo only, no money moves</span>
         </span>
-      </button>
+      </button>` : ''}
     </div>
 
     <button class="btn btn-green btn-block sell-submit" id="payBtn">Fund escrow · ${fmt(l.priceUsd)}</button>
@@ -647,7 +669,7 @@ function openCheckout(listingId) {
     keep this browser/profile. Log in, change the password and recovery email, then confirm. You have 24 hours;
     doing nothing auto-releases the funds to the seller.</div>`);
 
-  let method = chainReady ? 'chain' : 'demo';
+  let method = chainReady ? 'chain' : (DEMO_ENABLED ? 'demo' : null);
   $('#payMethods').querySelectorAll('.pay-method').forEach(b =>
     b.addEventListener('click', () => {
       if (b.disabled) return;
@@ -655,25 +677,24 @@ function openCheckout(listingId) {
       $('#payMethods').querySelectorAll('.pay-method').forEach(x => x.classList.toggle('selected', x === b));
     }));
 
-  $('#payBtn').onclick = () => {
+  const payBtn = $('#payBtn');
+  if (!method) {
+    payBtn.disabled = true;
+    payBtn.textContent = 'No payment method available';
+  }
+  payBtn.onclick = () => {
+    if (!method) return;
     const code = genClaimCode();
     if (method === 'chain') paySol(l.id, sol, code);
-    else fundEscrow(l.id, { method: 'demo' }, code);
+    else fundEscrowDemo(l.id, code);
   };
 }
 
 /* ── Escrow actions ────────────────────────────────── */
 
-async function fundEscrow(listingId, payment, code) {
-  const btn = $('#payBtn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Funding escrow…'; }
-  const { data: eid, error } = await sb.rpc('fund_escrow', { p_listing_id: listingId, p_payment: payment, p_claim_code: code });
-  if (error) {
-    toast('Could not fund escrow', rpcMsg(error, 'This account may no longer be available.'), 'error');
-    if (btn) { btn.disabled = false; btn.textContent = 'Fund escrow'; }
-    return;
-  }
-  addGuest(eid, code);
+/* Shared tail once an escrow exists (demo or verified chain payment):
+   the caller has already stored the claim code — refresh and open it. */
+async function afterFunded(eid) {
   await refreshData();
   closeModal();
   renderAll();
@@ -682,6 +703,24 @@ async function fundEscrow(listingId, payment, code) {
   setTimeout(() => openEscrowModal(eid), 350);
 }
 
+/* Simulated (no-money) funding — only when the operator leaves demo
+   payments enabled in app_config. */
+async function fundEscrowDemo(listingId, code) {
+  const btn = $('#payBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Funding escrow…'; }
+  const { data: eid, error } = await sb.rpc('fund_escrow_demo', { p_listing_id: listingId, p_claim_code: code });
+  if (error) {
+    toast('Could not fund escrow', rpcMsg(error, 'This account may no longer be available.'), 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Fund escrow'; }
+    return;
+  }
+  addGuest(eid, code);
+  await afterFunded(eid);
+}
+
+/* Real SOL payment: sign & send in Phantom, then let the server verify
+   the transaction on-chain before any escrow is created or credentials
+   are released. The browser NEVER marks a payment as received itself. */
 async function paySol(listingId, sol, code) {
   const provider = getPhantom();
   const w3 = window.solanaWeb3;
@@ -713,10 +752,10 @@ async function paySol(listingId, sol, code) {
       if (conf.value && conf.value.err) { toast('Transaction failed', 'The on-chain payment did not confirm. Nothing was placed into escrow.', 'error'); setBtn('Fund escrow', false); return; }
     }
 
-    await fundEscrow(listingId, {
-      method: 'chain', chain: 'solana', signature, from: from.toBase58(),
-      network: chain.name, url: chain.explorer + signature + chain.clusterQS,
-    }, code);
+    // Server-side verification is the ONLY thing that funds the escrow.
+    setBtn('Verifying payment…');
+    const eid = await verifyAndFund(listingId, signature, code, setBtn);
+    if (eid) { addGuest(eid, code); await afterFunded(eid); }
   } catch (err) {
     const rejected = err && (err.code === 4001 || /reject|denied|user rejected/i.test(err.message || ''));
     toast(rejected ? 'Payment cancelled' : 'Payment failed',
@@ -724,6 +763,46 @@ async function paySol(listingId, sol, code) {
       'error');
     setBtn('Fund escrow', false);
   }
+}
+
+/* Call the fund-escrow Edge Function, which re-checks the payment on
+   the chain (recipient, amount, confirmation, no replay) with the
+   service role and creates the escrow only if it genuinely paid.
+   Returns the escrow id on success, or null (with a toast) otherwise. */
+async function verifyAndFund(listingId, signature, code, setBtn) {
+  const url = `${CFG.SUPABASE_URL}/functions/v1/fund-escrow`;
+  const headers = {
+    'Content-Type': 'application/json',
+    apikey: CFG.SUPABASE_ANON_KEY,
+    Authorization: 'Bearer ' + CFG.SUPABASE_ANON_KEY,
+  };
+  const body = JSON.stringify({ listing_id: listingId, claim_code: code, signature });
+  // The tx is confirmed on our RPC, but the verifier's node may lag a
+  // moment; retry briefly on "not found yet" (409) before giving up.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    let res, data;
+    try {
+      res = await fetch(url, { method: 'POST', headers, body });
+      data = await res.json().catch(() => ({}));
+    } catch (e) {
+      toast('Verification failed', 'Could not reach the payment verifier. Your funds are safe on-chain; retry from your purchases.', 'error');
+      setBtn('Fund escrow', false);
+      return null;
+    }
+    if (res.status === 409 && attempt < 5) {   // not visible to verifier yet
+      if (setBtn) setBtn('Waiting for confirmation…');
+      await new Promise(r => setTimeout(r, 2000));
+      continue;
+    }
+    if (res.ok && data && data.escrow_id) return data.escrow_id;
+    toast('Payment not accepted',
+      data && data.error ? data.error : 'The payment could not be verified, so nothing was placed into escrow.',
+      'error');
+    setBtn('Fund escrow', false);
+    return null;
+  }
+  setBtn('Fund escrow', false);
+  return null;
 }
 
 async function guestRelease(id) {
@@ -1257,6 +1336,7 @@ async function init() {
   });
   wireAuthForm();
 
+  await loadRuntimeConfig();
   await refreshData();
   renderAll();
   fetchRates();
