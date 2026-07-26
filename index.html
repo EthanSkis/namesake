@@ -12,12 +12,15 @@
 </head>
 <body>
 
-<!-- ══════════ AUTH SCREEN ══════════ -->
-<div class="auth-screen" id="authScreen">
+<!-- ══════════ AUTH MODAL (sellers only) ══════════ -->
+<div class="auth-screen hidden" id="authScreen">
   <div class="auth-bg"></div>
   <div class="auth-card">
+    <button class="auth-close" id="authClose" aria-label="Close" type="button">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+    </button>
     <div class="auth-brand"><span class="logo-mark">◆</span> NAMESAKE</div>
-    <div class="auth-tag">Escrowed account marketplace · the handle is the product</div>
+    <div class="auth-tag" id="authTag">Sell an account — sign in or create a seller account</div>
 
     <div class="auth-tabs" id="authTabs">
       <button class="auth-tab active" data-auth="signin" type="button">Sign in</button>
@@ -43,13 +46,13 @@
     </form>
 
     <div class="auth-foot">
-      One account buys and sells. Login credentials are held server-side and
-      released only to a funded buyer through escrow.
+      Only sellers need an account. Browsing and buying are open to everyone —
+      a buyer's login is delivered through escrow and kept to that buyer alone.
     </div>
   </div>
 </div>
 
-<div class="app hidden" id="appRoot">
+<div class="app" id="appRoot">
 
   <!-- ══════════ SIDEBAR ══════════ -->
   <aside class="sidebar" id="sidebar">
@@ -102,11 +105,12 @@
           <button class="icon-btn" id="searchTopBtn" aria-label="Search">
             <svg viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2.2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
           </button>
-          <button class="user-chip" id="userChip">
+          <button class="btn btn-green btn-xs" id="signInBtn">Seller sign in</button>
+          <button class="user-chip hidden" id="userChip">
             <div class="avatar" id="userAvatar">R</div>
             <span class="user-col">
-              <span class="user-name" id="userName">reduxx</span>
-              <span class="user-role" id="userRole">Buyer account</span>
+              <span class="user-name" id="userName">seller</span>
+              <span class="user-role" id="userRole">Seller account</span>
             </span>
           </button>
         </div>
@@ -206,11 +210,12 @@
       <footer class="footer">
         <div class="footer-logo"><span class="logo-mark">◆</span> NAMESAKE</div>
         <p>What's for sale is an account; the handle is the product and the login is delivered through escrow.<br>
-        Users, listings and escrow state are stored server-side in Supabase with row-level security, so a seller's
-        sealed credentials are readable only by the buyer who funds escrow. On-chain payments are real transactions
-        signed in your wallet (Sepolia testnet by default). Funds paid into the escrow wallet are not released to
-        sellers automatically — a production deployment still needs an on-chain escrow contract or a custodial payout
-        agent. Trading platform accounts may also violate that platform's terms of service.</p>
+        Browsing and buying are open to everyone — only sellers need an account. Listings and escrow state live
+        server-side in Supabase with row-level security, so a seller's sealed credentials are readable only by the
+        buyer who funds escrow (a guest buyer is identified by a private claim code kept in their browser). On-chain
+        payments are real SOL transactions signed in Phantom (Solana devnet by default). SOL paid into the escrow
+        wallet is not released to sellers automatically — a production deployment still needs an on-chain escrow
+        program or a custodial payout agent. Trading platform accounts may also violate that platform's terms of service.</p>
         <p class="footer-fine">© 2026 Namesake · escrowed, not endorsed</p>
       </footer>
 
@@ -234,6 +239,7 @@
 <div class="toast-stack" id="toastStack"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.8/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
 <script src="config.js"></script>
 <script src="app.js"></script>
 </body>
